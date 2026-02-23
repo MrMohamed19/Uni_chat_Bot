@@ -1,9 +1,11 @@
 import os
-import httpx
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from dotenv import load_dotenv
+from groq import Groq, APIError
 
 # Load environment variables
 load_dotenv()
@@ -23,11 +25,12 @@ app.add_middleware(
 class ChatRequest(BaseModel):
     message: str
 
-# OpenRouter Configuration
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-# Using a popular free model. You can swap this for 'google/gemini-2.0-flash-exp:free' or others.
-MODEL_NAME = "openai/gpt-oss-120b:free"
+# Groq Configuration
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+MODEL_NAME = "llama-3.3-70b-versatile"
+
+# Initialize Groq client
+client = Groq(api_key=GROQ_API_KEY)
 
 # Load system prompt from file
 def load_system_prompt():
@@ -40,43 +43,61 @@ def load_system_prompt():
 
 SYSTEM_PROMPT = load_system_prompt()
 
+# Serve frontend static files (front is sibling of back)
+front_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "front"))
+if os.path.isdir(front_dir):
+    app.mount("/static", StaticFiles(directory=front_dir), name="static")
+
+@app.get("/")
+async def serve_index():
+    index_path = os.path.join(front_dir, "index.html")
+    if os.path.isfile(index_path):
+        return FileResponse(index_path)
+    raise HTTPException(status_code=404, detail="Index file not found")
+
 @app.post("/chat")
 async def chat_endpoint(request: ChatRequest):
-    if not OPENROUTER_API_KEY:
-        raise HTTPException(status_code=500, detail="OpenRouter API Key not configured.")
+    if not GROQ_API_KEY:
+        raise HTTPException(status_code=500, detail="Groq API Key not configured.")
 
-    headers = {
-        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-        "HTTP-Referer": "http://localhost:8000",
-        "X-Title": "Chatbot App",
-        "Content-Type": "application/json"
-    }
+    # Fallback models to try if the primary model fails
+    models_to_try = [
+        MODEL_NAME,
+        "llama-3.1-8b-instant",
+        "gemma2-9b-it",
+        "mixtral-8x7b-32768",
+    ]
 
-    payload = {
-        "model": MODEL_NAME,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": request.message}
-        ]
-    }
-
-    async with httpx.AsyncClient() as client:
+    last_error = None
+    for model in models_to_try:
         try:
-            response = await client.post(OPENROUTER_URL, json=payload, headers=headers, timeout=30.0)
-            response.raise_for_status()
-            
-            data = response.json()
-            # Extract content from OpenRouter response structure
-            ai_message = data["choices"][0]["message"]["content"]
-            
+            print(f"Trying model: {model}")
+            chat_completion = client.chat.completions.create(
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": request.message}
+                ],
+                model=model,
+                temperature=0.7,
+                max_tokens=2048,
+            )
+
+            ai_message = chat_completion.choices[0].message.content
+            print(f"Success with model: {model}")
             return {"reply": ai_message}
-            
-        except httpx.HTTPStatusError as e:
-            print(f"API Error: {e.response.text}")
-            raise HTTPException(status_code=e.response.status_code, detail="Error communicating with AI provider.")
+
+        except APIError as e:
+            last_error = str(e)
+            print(f"Model {model} failed: {last_error}")
+            continue
         except Exception as e:
-            print(f"Server Error: {str(e)}")
-            raise HTTPException(status_code=500, detail="Internal Server Error")
+            last_error = str(e)
+            print(f"Model {model} error: {last_error}")
+            continue
+
+    # All models failed
+    print(f"All models failed. Last error: {last_error}")
+    raise HTTPException(status_code=503, detail="All AI models are currently unavailable. Please try again later.")
 
 if __name__ == "__main__":
     import uvicorn
